@@ -55,6 +55,20 @@ TOPGG_TOKEN = os.getenv("TOPGG_TOKEN", "").strip()
 TOPGG_BOT_ID = os.getenv("TOPGG_BOT_ID", "").strip()
 PRO_SKU_ID = os.getenv("CHROMIE_PRO_SKU_ID", "").strip()       # Discord SKU for Chromie Pro (same one entitlements check)
 PRO_STORE_URL = os.getenv("CHROMIE_PRO_STORE_URL", "").strip()  # optional plain-link fallback for the subscribe button
+
+# ---- Limited-time Pro sale (e.g. Black Friday) ----
+# A second Discord SKU that grants exactly the same Pro as PRO_SKU_ID. The offer is
+# shown in the upgrade flow while the SKU + interval are set; unset either to hide it.
+# CHROMIE_PRO_SALE_ENDS_AT is optional: empty = open-ended sale; set it to auto-hide
+# the offer at that SIGNUP cutoff. Anyone who bought the sale SKU keeps Pro
+# afterwards (entitlement checks always include it).
+PRO_SALE_SKU_ID = os.getenv("CHROMIE_PRO_SALE_SKU_ID", "").strip()
+PRO_SALE_PRICE = os.getenv("CHROMIE_PRO_SALE_PRICE", "$1.99").strip()
+PRO_SALE_INTERVAL = os.getenv("CHROMIE_PRO_SALE_INTERVAL", "month").strip()  # confirmed monthly; override with "year" only if the SKU changes
+PRO_SALE_ENDS_AT = os.getenv("CHROMIE_PRO_SALE_ENDS_AT", "").strip()     # optional ISO, e.g. 2026-12-01T23:59 (no offset = US Central); empty = no deadline
+PRO_SALE_URL = os.getenv("CHROMIE_PRO_SALE_URL", "").strip()             # optional; defaults to the SKU's Discord store link
+PRO_SALE_NAME = os.getenv("CHROMIE_PRO_SALE_NAME", "Black Friday").strip() or "Black Friday"
+SALE_TZ = ZoneInfo("America/Chicago")
 TOPGG_FAIL_OPEN = False 
 _topgg_mismatch_warned = False
     
@@ -325,8 +339,139 @@ def get_pro_status_text(guild_state: Dict[str, Any]) -> str:
     return "🔒 Pro Locked"
 
 
-def build_pro_subscribe_view() -> Optional[discord.ui.View]:
+def pro_sku_ids() -> List[int]:
+    """Every SKU that grants Chromie Pro: the regular one plus the sale SKU (if set).
+    Entitlement checks use this so sale buyers get identical Pro, during and after
+    the sale window."""
+    out: List[int] = []
+    for raw in (PRO_SKU_ID, PRO_SALE_SKU_ID):
+        try:
+            sku = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if sku not in out:
+            out.append(sku)
+    return out
+
+
+_SALE_INTERVALS = {"month": "month", "monthly": "month", "mo": "month",
+                   "year": "year", "yearly": "year", "annual": "year", "annually": "year", "yr": "year"}
+
+
+def _parse_sale_deadline(raw: str) -> Optional[datetime]:
+    """ISO datetime -> aware datetime. No offset means US Central (SALE_TZ)."""
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=SALE_TZ)
+    return dt
+
+
+def pro_sale_config() -> Optional[Dict[str, Any]]:
+    """The configured sale, or None if any required value is missing/invalid.
+    Never guesses the billing interval: no confirmed interval, no offer."""
+    try:
+        sku_id = int(PRO_SALE_SKU_ID)
+    except (TypeError, ValueError):
+        return None
+    interval = _SALE_INTERVALS.get(PRO_SALE_INTERVAL.lower())
+    ends_at = _parse_sale_deadline(PRO_SALE_ENDS_AT) if PRO_SALE_ENDS_AT else None
+    if PRO_SALE_ENDS_AT and ends_at is None:
+        log_throttled(0, "sale_bad_deadline",
+                      f"[SALE] CHROMIE_PRO_SALE_ENDS_AT is not a valid ISO datetime: {PRO_SALE_ENDS_AT!r} — offer hidden.")
+        return None
+    if not interval or not PRO_SALE_PRICE:
+        return None
+    return {"sku_id": sku_id, "price": PRO_SALE_PRICE, "interval": interval,
+            "ends_at": ends_at, "name": PRO_SALE_NAME}
+
+
+def pro_sale_checkout_url(sku_id: int) -> Optional[str]:
+    """Direct checkout link for a SKU (Discord's app-directory store deep link)."""
+    if PRO_SALE_URL:
+        return PRO_SALE_URL
+    app_id = getattr(bot, "application_id", None)
+    if not app_id:
+        return None
+    return f"https://discord.com/application-directory/{app_id}/store/{sku_id}"
+
+
+def format_sale_deadline(ends_at: datetime) -> str:
+    """'Monday, December 1, 2026 at 11:59 PM CST' — always US Central."""
+    local = ends_at.astimezone(SALE_TZ)
+    hour = local.strftime("%I").lstrip("0") or "12"
+    return f"{local.strftime('%A, %B')} {local.day}, {local.year} at {hour}:{local.strftime('%M %p %Z')}"
+
+
+def pro_sale_offer(guild_state: Optional[Dict[str, Any]], now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+    """The sale offer to show this server, or None.
+
+    None when: the server already has Pro (same is_pro check every gate uses), the
+    sale isn't fully configured, or a configured signup deadline has passed
+    (no deadline = the offer runs until the sale env vars are removed)."""
+    if guild_state is not None and is_pro(guild_state):
+        return None
+    cfg = pro_sale_config()
+    if cfg is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if cfg["ends_at"] is not None and now >= cfg["ends_at"]:
+        return None
+    return {**cfg,
+            "url": pro_sale_checkout_url(cfg["sku_id"]),
+            "price_text": f"{cfg['price']}/{cfg['interval']}",
+            "deadline_text": format_sale_deadline(cfg["ends_at"]) if cfg["ends_at"] else None}
+
+
+def build_pro_sale_embed(offer: Dict[str, Any]) -> discord.Embed:
+    if offer.get("ends_at") is not None:
+        ts = int(offer["ends_at"].timestamp())
+        when = f"⏰ **Sign up by {offer['deadline_text']}** (<t:{ts}:R>).\n\n"
+    else:
+        when = "⏰ **Limited-time offer.** Lock in this price while it lasts.\n\n"
+    embed = discord.Embed(
+        title=f"🖤 {offer['name']} sale: Chromie Pro for {offer['price_text']}",
+        description=(
+            f"Get **Chromie Pro** for your whole server at **{offer['price']} per {offer['interval']}**, "
+            f"billed every {offer['interval']} through Discord.\n\n"
+            f"{when}"
+            "• ♾️ Unlimited events and countdown boards\n"
+            "• 🔁 Recurring reminders, 📋 templates, 📑 duplicate events\n"
+            "• 📊 Weekly digest, 🔥 unlimited streaks\n"
+            "• 🎨 All Supporter perks, no voting needed"
+        ),
+        color=discord.Color.from_rgb(20, 20, 20),
+    )
+    embed.set_footer(text="After purchase, run /sync_subscription if Pro doesn't unlock right away.")
+    return embed
+
+
+def build_pro_sale_view(offer: Dict[str, Any]) -> Optional[discord.ui.View]:
+    """Checkout button for the sale SKU: a direct store link, or Discord's premium
+    button for that SKU if we can't build the link."""
+    view = discord.ui.View(timeout=None)
+    if offer.get("url"):
+        view.add_item(discord.ui.Button(
+            style=discord.ButtonStyle.link, url=offer["url"],
+            label=f"🖤 Get Pro for {offer['price_text']}"[:80]))
+        return view
+    try:
+        view.add_item(discord.ui.Button(style=discord.ButtonStyle.premium, sku_id=offer["sku_id"]))
+        return view
+    except Exception:
+        return None
+
+
+def build_pro_subscribe_view(guild_state: Optional[Dict[str, Any]] = None) -> Optional[discord.ui.View]:
     """A one-button view to subscribe to Chromie Pro, shown on every Pro gate.
+    While a sale is running (and this server isn't Pro), the button checks out the
+    sale SKU instead.
 
     Prefers Discord's native premium/subscribe button — clicking it opens the
     in-client purchase flow for the Pro SKU (the same SKU entitlements are checked
@@ -334,6 +479,11 @@ def build_pro_subscribe_view() -> Optional[discord.ui.View]:
     a plain link button if CHROMIE_PRO_STORE_URL is set, else None (callers still show
     the text explanation). Built defensively so an older discord.py without premium
     buttons degrades to today's text-only gate instead of erroring."""
+    offer = pro_sale_offer(guild_state) if guild_state is not None else None
+    if offer is not None:
+        sale_view = build_pro_sale_view(offer)
+        if sale_view is not None:
+            return sale_view
     if PRO_SKU_ID:
         try:
             view = discord.ui.View(timeout=None)
@@ -349,17 +499,29 @@ def build_pro_subscribe_view() -> Optional[discord.ui.View]:
     return None
 
 
+def pro_gate_payload(guild_state: Optional[Dict[str, Any]], embed: discord.Embed) -> Dict[str, Any]:
+    """embeds + view for a Pro gate edited into an existing response: the gate embed,
+    plus the sale embed while a sale applies to this server."""
+    offer = pro_sale_offer(guild_state) if guild_state is not None else None
+    embeds = [embed] + ([build_pro_sale_embed(offer)] if offer else [])
+    return {"embeds": embeds, "view": build_pro_subscribe_view(guild_state)}
+
+
 async def send_pro_gate(interaction: discord.Interaction, *, content: Optional[str] = None,
                         embed: Optional[discord.Embed] = None):
     """Respond to a Pro-locked action with the explanation PLUS a clickable subscribe
     button (when the Pro SKU/URL is configured). Use for every 'this needs Pro' gate so
-    the upsell is consistent and actionable. Honors an already-acknowledged interaction."""
-    view = build_pro_subscribe_view()
+    the upsell is consistent and actionable. Honors an already-acknowledged interaction.
+    During a sale, a free server also sees the sale offer + its checkout button."""
+    guild_state = get_guild_state(interaction.guild_id) if interaction.guild_id else None
+    view = build_pro_subscribe_view(guild_state)
+    offer = pro_sale_offer(guild_state) if guild_state is not None else None
     base: Dict[str, Any] = {"ephemeral": True}
     if content is not None:
         base["content"] = content
-    if embed is not None:
-        base["embed"] = embed
+    embeds = [e for e in (embed, build_pro_sale_embed(offer) if offer else None) if e is not None]
+    if embeds:
+        base["embeds"] = embeds
 
     async def _send(extra: Dict[str, Any]):
         kwargs = {**base, **extra}
@@ -1130,10 +1292,10 @@ async def check_discord_entitlements(guild_id: int) -> bool:
     Uses Discord's entitlements API to check for active subscriptions.
     """
     try:
-        # Get the SKU ID for Chromie Pro from environment
-        SKU_ID = os.getenv("CHROMIE_PRO_SKU_ID", "").strip()
-        
-        if not SKU_ID:
+        # Every SKU that grants Pro (regular + any sale SKU)
+        sku_ids = pro_sku_ids()
+
+        if not sku_ids:
             print("[ENTITLEMENTS] SKU ID not configured")
             return False
         
@@ -1151,7 +1313,7 @@ async def check_discord_entitlements(guild_id: int) -> bool:
             entitlements = await bot.http.get_entitlements(
                 application_id=app_id,
                 guild_id=guild_id,
-                sku_ids=[int(SKU_ID)],
+                sku_ids=sku_ids,
                 exclude_ended=True  # Only get active subscriptions
             )
             
@@ -4698,7 +4860,7 @@ class GuidedFirstEventModal(discord.ui.Modal):
         proceed, content, embed = await setup_countdown_channel(guild, channel, interaction.user)
         if not proceed:
             if embed is not None:
-                await interaction.edit_original_response(content=content, embed=embed, view=build_pro_subscribe_view())
+                await interaction.edit_original_response(content=content, **pro_gate_payload(get_guild_state(guild.id), embed))
             else:
                 await interaction.edit_original_response(content=content)
             return
@@ -4852,7 +5014,7 @@ async def seteventchannel(interaction: discord.Interaction):
 
     proceed, content, embed = await setup_countdown_channel(guild, interaction.channel, interaction.user)
     if embed is not None:
-        await interaction.edit_original_response(content=content, embed=embed, view=build_pro_subscribe_view())
+        await interaction.edit_original_response(content=content, **pro_gate_payload(get_guild_state(guild.id), embed))
     else:
         await interaction.edit_original_response(content=content)
 
@@ -4900,7 +5062,7 @@ async def setstreakchannel(interaction: discord.Interaction):
 
     proceed, content, embed = await setup_streak_channel(guild, interaction.channel, interaction.user)
     if embed is not None:
-        await interaction.edit_original_response(content=content, embed=embed, view=build_pro_subscribe_view())
+        await interaction.edit_original_response(content=content, **pro_gate_payload(get_guild_state(guild.id), embed))
     else:
         await interaction.edit_original_response(content=content)
 
@@ -7842,7 +8004,15 @@ async def pro_status(interaction: discord.Interaction):
     embed.add_field(name="Pro Until", value=str(pro_until), inline=False)
     if is_discord_sub:
         embed.add_field(name="Type", value="Discord Subscription (Auto-renewing)", inline=False)
-    
+
+    # Upgrade flow: during a sale, a non-Pro server also sees the offer (ephemeral,
+    # via the deferred response). pro_sale_offer() returns None for Pro servers.
+    offer = pro_sale_offer(guild_state)
+    if offer is not None:
+        await interaction.edit_original_response(
+            embeds=[embed, build_pro_sale_embed(offer)], view=build_pro_sale_view(offer))
+        return
+
     await interaction.edit_original_response(embed=embed)
 
 
@@ -7881,7 +8051,12 @@ async def sync_subscription(interaction: discord.Interaction):
                 value="Subscribe to Chromie Pro via Discord Server Subscription for $2.99/month",
                 inline=False
             )
-        
+            offer = pro_sale_offer(get_guild_state(interaction.guild_id))
+            if offer is not None:
+                await interaction.edit_original_response(
+                    embeds=[embed, build_pro_sale_embed(offer)], view=build_pro_sale_view(offer))
+                return
+
         await interaction.edit_original_response(embed=embed)
     except Exception as e:
         embed = discord.Embed(
@@ -7890,6 +8065,18 @@ async def sync_subscription(interaction: discord.Interaction):
             color=discord.Color.red()
         )
         await interaction.edit_original_response(embed=embed)
+
+
+@bot.event
+async def on_entitlement_create(entitlement: discord.Entitlement):
+    """A purchase just happened: unlock Pro right away for any Pro-granting SKU
+    (regular or sale) instead of waiting for an admin to run /sync_subscription."""
+    try:
+        guild_id = getattr(entitlement, "guild_id", None)
+        if guild_id and getattr(entitlement, "sku_id", None) in pro_sku_ids():
+            await sync_discord_subscription(int(guild_id))
+    except Exception as e:
+        print(f"[ENTITLEMENTS] on_entitlement_create failed: {type(e).__name__}: {e}")
 
 
 # Bot startup (def main + the __main__ guard) lives at the very END of this file,
