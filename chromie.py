@@ -1380,7 +1380,7 @@ async def sync_discord_subscription(guild_id: int) -> bool:
 # Owner-only commands are hidden from the 600+ public servers by registering them
 # ONLY in the dev guild (DEV_GUILD_ID). They're defined globally at import (so
 # they're easy to find), then relocated to the dev guild in setup_hook below.
-OWNER_ONLY_COMMANDS = {"announce_update", "prune_state", "owner_unlock"}
+OWNER_ONLY_COMMANDS = {"announce_update", "announce_sale", "prune_state", "owner_unlock"}
 
 
 class ChromieBot(commands.Bot):
@@ -8276,6 +8276,129 @@ async def announce_update(interaction: discord.Interaction, confirm: bool = Fals
             f"⚠️ Failed (no access / channel gone): **{result['failed']}**"
         )
     await interaction.followup.send(msg, ephemeral=True)
+
+
+# ==========================
+# PRO SALE ANNOUNCEMENT (owner-only, one post per non-Pro server)
+# ==========================
+
+def _sale_announce_intro(offer: Dict[str, Any]) -> str:
+    """Friendly one-liner above the sale card, so a broadcast reads as a note from
+    the dev rather than a cold ad. The upgrade-flow offer doesn't use this."""
+    return f"💜 Thanks for counting down with Chromie! A one-time heads-up about our {offer['name']} deal:"
+
+
+def _sale_announce_key(offer: Dict[str, Any]) -> str:
+    # Keyed on the sale SKU: each sale posts at most once per server, even if the
+    # command is re-run or the bot restarts mid-broadcast.
+    return f"pro-sale-{offer['sku_id']}"
+
+
+async def _broadcast_pro_sale(offer: Dict[str, Any], *, confirm: bool, throttle: float = 0.5,
+                              check_entitlements: bool = True) -> dict:
+    """Post the sale offer ONCE per server that doesn't have Pro, in its first live
+    countdown channel (falls through to the next channel if one can't be posted in).
+
+    Skips: Pro servers (is_pro, plus a live entitlement check on confirm so a
+    subscriber who never ran /sync_subscription isn't pitched), servers Chromie has
+    left, servers with no live countdown, and servers already sent this sale.
+    confirm=False only counts. Progress is saved after each send (resumable)."""
+    key = _sale_announce_key(offer)
+    r = {"sent": 0, "would_send": 0, "pro": 0, "already": 0, "no_channel": 0, "left": 0, "failed": 0}
+    intro = _sale_announce_intro(offer)
+    embed = build_pro_sale_embed(offer)
+    view = build_pro_sale_view(offer)
+    for gid_str, guild_state in list(state.get("guilds", {}).items()):
+        try:
+            gid = int(gid_str)
+        except (TypeError, ValueError):
+            continue
+        if is_pro(guild_state):
+            r["pro"] += 1
+            continue
+        if bot.get_guild(gid) is None:
+            r["left"] += 1
+            continue
+        announced = guild_state.setdefault("_announced", {})
+        if announced.get(key):
+            r["already"] += 1
+            continue
+        channels = [cid for cid, cs in iter_channel_states(guild_state) if cs.get("pinned_message_id")]
+        if not channels:
+            r["no_channel"] += 1
+            continue
+        if not confirm:
+            r["would_send"] += 1
+            continue
+        if check_entitlements and await check_discord_entitlements(gid):
+            await sync_discord_subscription(gid)
+            r["pro"] += 1
+            continue
+        posted = False
+        for cid in channels:
+            channel = await get_text_channel(int(cid))
+            if channel is None:
+                continue
+            try:
+                await channel.send(content=intro, embed=embed, view=view,
+                                   allowed_mentions=discord.AllowedMentions.none())
+            except Exception as e:
+                print(f"[SaleAnnounce] {gid_str}/{cid} failed: {type(e).__name__}: {e}")
+                continue
+            announced[key] = [str(cid)]
+            save_state()
+            posted = True
+            break
+        if posted:
+            r["sent"] += 1
+            if throttle:
+                await asyncio.sleep(throttle)
+        else:
+            r["failed"] += 1
+    return r
+
+
+@bot.tree.command(name="announce_sale", description="[Owner] Post the Pro sale once to each non-Pro server's countdown channel.")
+@app_commands.describe(confirm="Leave unchecked for a dry run (counts + preview). Set True to actually send.")
+async def announce_sale(interaction: discord.Interaction, confirm: bool = False):
+    if not await _is_bot_owner(interaction):
+        await interaction.response.send_message("❌ Owner only.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    offer = pro_sale_offer(None)
+    if offer is None:
+        await interaction.followup.send(
+            "❌ No sale is active. Set `CHROMIE_PRO_SALE_SKU_ID` (and check `CHROMIE_PRO_SALE_ENDS_AT` "
+            "hasn't passed), redeploy, then try again.", ephemeral=True)
+        return
+
+    result = await _broadcast_pro_sale(offer, confirm=confirm)
+    tally = (
+        f"⏭️ Skipped: **{result['pro']}** have Pro • **{result['already']}** already got this sale • "
+        f"**{result['no_channel']}** have no live countdown • **{result['left']}** Chromie has left"
+    )
+    if not confirm:
+        msg = (
+            f"🧪 **Dry run — nothing sent.**\n"
+            f"Would post to **{result['would_send']}** servers (one message each, in their countdown channel, no pings).\n"
+            f"{tally}\n\n"
+            f"Before sending, each server's subscription is re-checked with Discord, so the real count "
+            f"may be a little lower. Re-run with **confirm: True** to send.\n\n"
+            f"**Preview** (each server sees this):\n>>> {_sale_announce_intro(offer)}"
+        )
+        await interaction.followup.send(msg, embed=build_pro_sale_embed(offer),
+                                        view=build_pro_sale_view(offer), ephemeral=True)
+        return
+
+    print(f"[SaleAnnounce] done: {result}")  # in case the reply below outlives the 15-min interaction window
+    try:
+        await interaction.followup.send(
+            f"📣 **Sale announcement sent!**\n✅ Posted: **{result['sent']}**\n{tally}\n"
+            f"⚠️ Couldn't post (no access / channel gone): **{result['failed']}**",
+            ephemeral=True)
+    except Exception:
+        pass
 
 
 # ==========================

@@ -327,6 +327,102 @@ def test_sale_extras_empty_for_pro_server():
     assert chromie.pro_sale_extras(None) == {}
 
 
+# ---------- /announce_sale broadcaster ----------
+
+class FakeChannel:
+    def __init__(self, cid, log, fail=False):
+        self.id, self.log, self.fail = cid, log, fail
+
+    async def send(self, *, content=None, embed=None, view=None, allowed_mentions=None):
+        if self.fail:
+            raise RuntimeError("Missing Access")
+        self.contents.append(content)
+        self.log.append((self.id, embed.title, allowed_mentions))
+
+    contents = []
+
+
+def _broadcast_world(entitled=()):
+    """Servers: 1 free (2 channels), 2 Pro, 3 free + no live countdown, 4 left,
+    5 free whose first channel fails, 6 free-in-state but actually subscribed."""
+    live = {"pinned_message_id": 1}
+    chromie.state = {"guilds": {
+        "1": {"pro": {}, "channels": {"101": dict(live), "102": dict(live)}},
+        "2": {"pro": {"discord_subscription": True}, "channels": {"201": dict(live)}},
+        "3": {"pro": {}, "channels": {"301": {}}},
+        "4": {"pro": {}, "channels": {"401": dict(live)}},
+        "5": {"pro": {}, "channels": {"501": dict(live), "502": dict(live)}},
+        "6": {"pro": {}, "channels": {"601": dict(live)}},
+    }}
+    log = []
+
+    async def fake_channel(cid):
+        return FakeChannel(int(cid), log, fail=(int(cid) == 501))
+
+    async def fake_entitled(gid):
+        return gid in entitled
+
+    async def fake_sync(gid):
+        return True
+
+    patches = {
+        "get_text_channel": fake_channel,
+        "check_discord_entitlements": fake_entitled,
+        "sync_discord_subscription": fake_sync,
+        "save_state": lambda: None,
+    }
+    orig = {k: getattr(chromie, k) for k in patches}
+    orig_get_guild = chromie.bot.get_guild
+    for k, v in patches.items():
+        setattr(chromie, k, v)
+    chromie.bot.get_guild = lambda gid: None if gid == 4 else SimpleNamespace(id=gid)
+
+    def restore():
+        for k, v in orig.items():
+            setattr(chromie, k, v)
+        chromie.bot.get_guild = orig_get_guild
+    return log, restore
+
+
+def test_announce_sale_dry_run_counts_only():
+    _sale_live()
+    log, restore = _broadcast_world(entitled={6})
+    try:
+        offer = chromie.pro_sale_offer(None)
+        r = asyncio.run(chromie._broadcast_pro_sale(offer, confirm=False, throttle=0))
+    finally:
+        restore()
+    assert log == []
+    assert r["would_send"] == 3          # 1, 5, 6 (6 is re-checked only on confirm)
+    assert r["pro"] == 1 and r["no_channel"] == 1 and r["left"] == 1
+
+
+def test_announce_sale_sends_once_per_free_server_and_skips_pro():
+    _sale_live()
+    log, restore = _broadcast_world(entitled={6})
+    try:
+        offer = chromie.pro_sale_offer(None)
+        r = asyncio.run(chromie._broadcast_pro_sale(offer, confirm=True, throttle=0))
+        sent_channels = [cid for cid, _, _ in log]
+        # one post per server: guild 1 -> its first channel only; guild 5 falls through to 502
+        assert sent_channels == [101, 502], sent_channels
+        assert all("$1.99/month" in title for _, title, _ in log)
+        intro = "💜 Thanks for counting down with Chromie! A one-time heads-up about our Black Friday deal:"
+        assert FakeChannel.contents[-2:] == [intro, intro], FakeChannel.contents
+        assert all(am is not None and am.everyone is False for _, _, am in log)  # no pings
+        assert r["sent"] == 2 and r["pro"] == 2   # guild 2 + live-entitled guild 6
+        # re-running never double-posts
+        r2 = asyncio.run(chromie._broadcast_pro_sale(offer, confirm=True, throttle=0))
+        assert [cid for cid, _, _ in log] == [101, 502]
+        assert r2["sent"] == 0 and r2["already"] == 2
+    finally:
+        restore()
+
+
+def test_announce_sale_is_owner_only_command():
+    assert "announce_sale" in chromie.OWNER_ONLY_COMMANDS
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0
