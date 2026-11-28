@@ -98,6 +98,18 @@ def test_grandfathered_over_limit_message_is_friendly():
     assert "5/3" not in msg, msg
 
 
+def test_limit_refusals_are_marked_for_sale_offer():
+    # Callers attach the Pro sale offer only to limit refusals, never to successes.
+    msg, _ = _add(_channel_state(1), voted=False, pro=False)
+    assert isinstance(msg, chromie.EventLimitMessage), msg
+    msg, _ = _add(_channel_state(3), voted=True, pro=False)
+    assert isinstance(msg, chromie.EventLimitMessage), msg
+    msg, _ = _add(_channel_state(5), voted=False, pro=False)   # grandfathered, above cap
+    assert isinstance(msg, chromie.EventLimitMessage), msg
+    msg, _ = _add(_channel_state(0), voted=False, pro=False)
+    assert not isinstance(msg, chromie.EventLimitMessage), msg
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

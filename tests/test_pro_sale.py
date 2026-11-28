@@ -178,6 +178,7 @@ class FakeResponse:
 class FakeInteraction:
     def __init__(self, guild_id):
         self.guild_id = guild_id
+        self.user = SimpleNamespace(id=42)
         self.response = FakeResponse()
         self.edited = None
 
@@ -205,17 +206,84 @@ def _titles(kw):
     return [e.title for e in embeds]
 
 
-def test_pro_gate_free_server_gets_ephemeral_offer():
+def test_event_pro_option_gate_shows_ephemeral_offer():
+    # /event -> Repeat / Duplicate call send_pro_gate(..., sale=True)
+    _sale_live()
+    inter = FakeInteraction(7)
+    _with_state(7, FREE, lambda: asyncio.run(chromie.send_pro_gate(
+        inter, content="💎 Recurring reminders are a Pro feature.", sale=True)))
+    sent = inter.response.sent
+    assert sent["ephemeral"] is True
+    assert any("$1.99/month" in t for t in _titles(sent))
+    assert sent["view"].children[0].url.endswith(f"/store/{SALE_SKU}")
+
+
+def test_other_pro_gates_do_not_show_offer():
+    # Every other Pro gate (themes, digest, channels, streaks...) stays as before.
     _sale_live()
     inter = FakeInteraction(7)
     gate = chromie.discord.Embed(title="❌ Chromie Pro Required")
     _with_state(7, FREE, lambda: asyncio.run(chromie.send_pro_gate(inter, embed=gate)))
     sent = inter.response.sent
-    assert sent["ephemeral"] is True
-    titles = _titles(sent)
-    assert titles[0] == "❌ Chromie Pro Required"
-    assert any("$1.99/month" in t for t in titles[1:])
-    assert sent["view"].children[0].url.endswith(f"/store/{SALE_SKU}")
+    assert _titles(sent) == ["❌ Chromie Pro Required"]
+    assert getattr(sent["view"].children[0], "sku_id", None) == REG_SKU
+
+
+def test_event_pro_option_gate_pro_server_has_no_offer():
+    _sale_live()
+    inter = FakeInteraction(7)
+    _with_state(7, PRO, lambda: asyncio.run(chromie.send_pro_gate(inter, content="x", sale=True)))
+    assert _titles(inter.response.sent) == []
+
+
+def test_event_add_modal_limit_shows_offer():
+    # /event -> Add event, refused for the event limit -> offer attached
+    _sale_live()
+    limit_msg = chromie.EventLimitMessage("❌ **Event limit reached!**")
+
+    async def fake_add(*a, **k):
+        return limit_msg, False
+
+    orig = (chromie.add_event_core, chromie.get_channel_state)
+    chromie.add_event_core = fake_add
+    chromie.get_channel_state = lambda g, c: {"events": []}
+    try:
+        modal = chromie.EventAddModal(11, 99, FakeInteraction(11))
+        inter = FakeInteraction(11)
+        _with_state(11, FREE, lambda: asyncio.run(modal.on_submit(inter)))
+    finally:
+        chromie.add_event_core, chromie.get_channel_state = orig
+    assert inter.response.deferred == {"ephemeral": True}
+    assert inter.edited["content"] == limit_msg
+    assert "$1.99/month" in inter.edited["embed"].title
+    assert inter.edited["view"].children[0].url.endswith(f"/store/{SALE_SKU}")
+
+
+def test_event_add_modal_success_has_no_offer():
+    _sale_live()
+
+    async def fake_add(*a, **k):
+        return "✅ Added event **x**", False
+
+    orig = (chromie.add_event_core, chromie.get_channel_state)
+    chromie.add_event_core = fake_add
+    chromie.get_channel_state = lambda g, c: {"events": []}
+    try:
+        modal = chromie.EventAddModal(12, 99, FakeInteraction(12))
+        inter = FakeInteraction(12)
+        _with_state(12, FREE, lambda: asyncio.run(modal.on_submit(inter)))
+    finally:
+        chromie.add_event_core, chromie.get_channel_state = orig
+    assert set(inter.edited) == {"content"}
+
+
+def test_offer_embed_has_clickable_subscribe_link():
+    _sale_live()
+    offer = chromie.pro_sale_offer(FREE)
+    embed = chromie.build_pro_sale_embed(offer)
+    link = f"https://discord.com/application-directory/42/store/{SALE_SKU}"
+    assert embed.url == link
+    assert f"Subscribe to Chromie Pro for $1.99/month]({link})" in embed.description
 
 
 def test_pro_status_pro_server_sees_usual_status():
@@ -245,18 +313,18 @@ def test_pro_status_free_server_after_deadline_has_no_offer():
     assert _titles(inter.edited) == ["❌ NOT PRO"]
 
 
-def test_gate_view_falls_back_to_regular_sku_after_deadline():
+def test_event_gate_falls_back_to_regular_sku_after_deadline():
     _configure(ends=(datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat())
-    view = chromie.build_pro_subscribe_view(FREE)
-    assert view is not None
-    assert getattr(view.children[0], "sku_id", None) == REG_SKU
+    inter = FakeInteraction(7)
+    _with_state(7, FREE, lambda: asyncio.run(chromie.send_pro_gate(inter, content="x", sale=True)))
+    assert _titles(inter.response.sent) == []
+    assert getattr(inter.response.sent["view"].children[0], "sku_id", None) == REG_SKU
 
 
-def test_channel_gate_payload_for_pro_server_has_no_offer():
+def test_sale_extras_empty_for_pro_server():
     _sale_live()
-    gate = chromie.discord.Embed(title="gate")
-    payload = chromie.pro_gate_payload(PRO, gate)
-    assert [e.title for e in payload["embeds"]] == ["gate"]
+    assert chromie.pro_sale_extras(PRO) == {}
+    assert chromie.pro_sale_extras(None) == {}
 
 
 if __name__ == "__main__":
