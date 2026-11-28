@@ -435,8 +435,13 @@ def build_pro_sale_embed(offer: Dict[str, Any]) -> discord.Embed:
         when = f"⏰ **Sign up by {offer['deadline_text']}** (<t:{ts}:R>).\n\n"
     else:
         when = "⏰ **Limited-time offer.** Lock in this price while it lasts.\n\n"
+    # Clickable text link too (not just the button), so there's always something to
+    # tap to subscribe; the title links to checkout as well.
+    url = offer.get("url")
+    link = f"\n\n**[👉 Subscribe to Chromie Pro for {offer['price_text']}]({url})**" if url else ""
     embed = discord.Embed(
         title=f"🖤 {offer['name']} sale: Chromie Pro for {offer['price_text']}",
+        url=url or None,
         description=(
             f"Get **Chromie Pro** for your whole server at **{offer['price']} per {offer['interval']}**, "
             f"billed every {offer['interval']} through Discord.\n\n"
@@ -445,6 +450,7 @@ def build_pro_sale_embed(offer: Dict[str, Any]) -> discord.Embed:
             "• 🔁 Recurring reminders, 📋 templates, 📑 duplicate events\n"
             "• 📊 Weekly digest, 🔥 unlimited streaks\n"
             "• 🎨 All Supporter perks, no voting needed"
+            f"{link}"
         ),
         color=discord.Color.from_rgb(20, 20, 20),
     )
@@ -468,10 +474,8 @@ def build_pro_sale_view(offer: Dict[str, Any]) -> Optional[discord.ui.View]:
         return None
 
 
-def build_pro_subscribe_view(guild_state: Optional[Dict[str, Any]] = None) -> Optional[discord.ui.View]:
+def build_pro_subscribe_view() -> Optional[discord.ui.View]:
     """A one-button view to subscribe to Chromie Pro, shown on every Pro gate.
-    While a sale is running (and this server isn't Pro), the button checks out the
-    sale SKU instead.
 
     Prefers Discord's native premium/subscribe button — clicking it opens the
     in-client purchase flow for the Pro SKU (the same SKU entitlements are checked
@@ -479,11 +483,6 @@ def build_pro_subscribe_view(guild_state: Optional[Dict[str, Any]] = None) -> Op
     a plain link button if CHROMIE_PRO_STORE_URL is set, else None (callers still show
     the text explanation). Built defensively so an older discord.py without premium
     buttons degrades to today's text-only gate instead of erroring."""
-    offer = pro_sale_offer(guild_state) if guild_state is not None else None
-    if offer is not None:
-        sale_view = build_pro_sale_view(offer)
-        if sale_view is not None:
-            return sale_view
     if PRO_SKU_ID:
         try:
             view = discord.ui.View(timeout=None)
@@ -499,27 +498,38 @@ def build_pro_subscribe_view(guild_state: Optional[Dict[str, Any]] = None) -> Op
     return None
 
 
-def pro_gate_payload(guild_state: Optional[Dict[str, Any]], embed: discord.Embed) -> Dict[str, Any]:
-    """embeds + view for a Pro gate edited into an existing response: the gate embed,
-    plus the sale embed while a sale applies to this server."""
+def pro_sale_extras(guild_state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """{embed, view} for the sale offer to attach to a reply, or {} when no sale
+    applies (server is Pro, sale not configured, or past its deadline). Only the
+    chosen upgrade moments use this: /pro_status, the /event Pro options, and the
+    event limit in /addevent + /event -> Add event."""
     offer = pro_sale_offer(guild_state) if guild_state is not None else None
-    embeds = [embed] + ([build_pro_sale_embed(offer)] if offer else [])
-    return {"embeds": embeds, "view": build_pro_subscribe_view(guild_state)}
+    if offer is None:
+        return {}
+    out: Dict[str, Any] = {"embed": build_pro_sale_embed(offer)}
+    view = build_pro_sale_view(offer)
+    if view is not None:
+        out["view"] = view
+    return out
 
 
 async def send_pro_gate(interaction: discord.Interaction, *, content: Optional[str] = None,
-                        embed: Optional[discord.Embed] = None):
+                        embed: Optional[discord.Embed] = None, sale: bool = False):
     """Respond to a Pro-locked action with the explanation PLUS a clickable subscribe
     button (when the Pro SKU/URL is configured). Use for every 'this needs Pro' gate so
     the upsell is consistent and actionable. Honors an already-acknowledged interaction.
-    During a sale, a free server also sees the sale offer + its checkout button."""
-    guild_state = get_guild_state(interaction.guild_id) if interaction.guild_id else None
-    view = build_pro_subscribe_view(guild_state)
-    offer = pro_sale_offer(guild_state) if guild_state is not None else None
+    sale=True (only the /event Pro options) also attaches the sale offer + its
+    checkout button while a sale applies to this server."""
+    view = build_pro_subscribe_view()
+    extras: Dict[str, Any] = {}
+    if sale and interaction.guild_id:
+        extras = pro_sale_extras(get_guild_state(interaction.guild_id))
+    if extras.get("view") is not None:
+        view = extras["view"]
     base: Dict[str, Any] = {"ephemeral": True}
     if content is not None:
         base["content"] = content
-    embeds = [e for e in (embed, build_pro_sale_embed(offer) if offer else None) if e is not None]
+    embeds = [e for e in (embed, extras.get("embed")) if e is not None]
     if embeds:
         base["embeds"] = embeds
 
@@ -4860,7 +4870,7 @@ class GuidedFirstEventModal(discord.ui.Modal):
         proceed, content, embed = await setup_countdown_channel(guild, channel, interaction.user)
         if not proceed:
             if embed is not None:
-                await interaction.edit_original_response(content=content, **pro_gate_payload(get_guild_state(guild.id), embed))
+                await interaction.edit_original_response(content=content, embed=embed, view=build_pro_subscribe_view())
             else:
                 await interaction.edit_original_response(content=content)
             return
@@ -5014,7 +5024,7 @@ async def seteventchannel(interaction: discord.Interaction):
 
     proceed, content, embed = await setup_countdown_channel(guild, interaction.channel, interaction.user)
     if embed is not None:
-        await interaction.edit_original_response(content=content, **pro_gate_payload(get_guild_state(guild.id), embed))
+        await interaction.edit_original_response(content=content, embed=embed, view=build_pro_subscribe_view())
     else:
         await interaction.edit_original_response(content=content)
 
@@ -5062,7 +5072,7 @@ async def setstreakchannel(interaction: discord.Interaction):
 
     proceed, content, embed = await setup_streak_channel(guild, interaction.channel, interaction.user)
     if embed is not None:
-        await interaction.edit_original_response(content=content, **pro_gate_payload(get_guild_state(guild.id), embed))
+        await interaction.edit_original_response(content=content, embed=embed, view=build_pro_subscribe_view())
     else:
         await interaction.edit_original_response(content=content)
 
@@ -6535,7 +6545,8 @@ class EventAddModal(discord.ui.Modal):
             date=str(self.date.value).strip(), time=str(self.time.value).strip(),
             name=str(self.name.value).strip(),
         )
-        await interaction.edit_original_response(content=msg)
+        extras = pro_sale_extras(g) if isinstance(msg, EventLimitMessage) else {}
+        await interaction.edit_original_response(content=msg, **extras)
         try:
             await self.parent.edit_original_response(
                 embed=build_event_hub_embed(cs, g), view=EventHubView(self.gid, self.cid)
@@ -7023,7 +7034,8 @@ class EventActionSelect(discord.ui.Select):
             if not is_pro(g):
                 await send_pro_gate(
                     interaction,
-                    content="💎 Recurring reminders are a **Chromie Pro** feature ($2.99/mo). Subscribe via Discord Server Subscription.")
+                    content="💎 Recurring reminders are a **Chromie Pro** feature ($2.99/mo). Subscribe via Discord Server Subscription.",
+                    sale=True)
                 return
             await interaction.response.edit_message(
                 embed=discord.Embed(title="🔁 Repeat", description="Set or turn off recurring reminders.", color=EMBED_COLOR),
@@ -7032,7 +7044,8 @@ class EventActionSelect(discord.ui.Select):
             if not is_pro(g):
                 await send_pro_gate(
                     interaction,
-                    content="💎 Duplicating events is a **Chromie Pro** feature ($2.99/mo). Subscribe via Discord Server Subscription.")
+                    content="💎 Duplicating events is a **Chromie Pro** feature ($2.99/mo). Subscribe via Discord Server Subscription.",
+                    sale=True)
                 return
             await interaction.response.send_modal(EventDupeModal(gid, cid, ev, interaction))
         elif choice == "delete":
@@ -7068,6 +7081,11 @@ async def event_hub(interaction: discord.Interaction):
     await interaction.response.send_message(
         embed=build_event_hub_embed(cs, g), view=EventHubView(guild.id, cid), ephemeral=True
     )
+
+
+class EventLimitMessage(str):
+    """add_event_core's reply when the add was refused for the tier's event limit,
+    so callers can attach the Pro sale offer. Compares equal to a plain str."""
 
 
 async def add_event_core(guild, guild_state, cs, cid, *, actor, member, date, time, name):
@@ -7119,20 +7137,20 @@ async def add_event_core(guild, guild_state, cs, cid, *, actor, member, date, ti
             )
 
         if tier_name == "Free":
-            return headline + (
+            return EventLimitMessage(headline + (
                 f"**Upgrade options:**\n"
                 f"• 🗳️ **Vote on Top.gg** → Get 3 events (resets every 12 hours)\n"
                 f"  Use `/vote` to get the link!\n"
                 f"• 💎 **Chromie Pro** → Unlimited events + premium features\n\n"
                 f"Or delete an event from `/event` first."
-            ), False
-        return headline + (
+            )), False
+        return EventLimitMessage(headline + (
             f"**Upgrade to Chromie Pro for:**\n"
             f"• ♾️ Unlimited events\n"
             f"• 💎 Premium features\n"
             f"• 🎨 Advanced customization\n\n"
             f"Or delete an event from `/event` first."
-        ), False
+        )), False
 
     try:
         dt = datetime.strptime(f"{date} {time}", "%m/%d/%Y %H:%M").replace(tzinfo=tz)
@@ -7371,7 +7389,8 @@ async def addevent(interaction: discord.Interaction, date: str, time: str, name:
         guild, guild_state, cs, cid,
         actor=interaction.user, member=member, date=date, time=time, name=name,
     )
-    await interaction.edit_original_response(content=msg)
+    extras = pro_sale_extras(guild_state) if isinstance(msg, EventLimitMessage) else {}
+    await interaction.edit_original_response(content=msg, **extras)
     if nudge:
         await maybe_vote_nudge(interaction, "Event scheduled! Vote on Top.gg to unlock 3 events.")
 
@@ -8051,12 +8070,6 @@ async def sync_subscription(interaction: discord.Interaction):
                 value="Subscribe to Chromie Pro via Discord Server Subscription for $2.99/month",
                 inline=False
             )
-            offer = pro_sale_offer(get_guild_state(interaction.guild_id))
-            if offer is not None:
-                await interaction.edit_original_response(
-                    embeds=[embed, build_pro_sale_embed(offer)], view=build_pro_sale_view(offer))
-                return
-
         await interaction.edit_original_response(embed=embed)
     except Exception as e:
         embed = discord.Embed(
